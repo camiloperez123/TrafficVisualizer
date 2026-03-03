@@ -1,0 +1,191 @@
+{
+  "project_name": "Ejemplo_Intersección_Principal",
+  "intersection_config": {
+    "name": "Intersección_Principal",
+    "entry_lanes": [
+      {
+        "name": "Norte_Entrada",
+        "vertices": [
+          [
+            580,
+            0
+          ],
+          [
+            700,
+            0
+          ],
+          [
+            700,
+            210
+          ],
+          [
+            580,
+            210
+          ]
+        ],
+        "direction": 270
+      },
+      {
+        "name": "Sur_Entrada",
+        "vertices": [
+          [
+            580,
+            510
+          ],
+          [
+            700,
+            510
+          ],
+          [
+            700,
+            720
+          ],
+          [
+            580,
+            720
+          ]
+        ],
+        "direction": 90
+      },
+      {
+        "name": "Este_Entrada",
+        "vertices": [
+          [
+            790,
+            300
+          ],
+          [
+            1280,
+            300
+          ],
+          [
+            1280,
+            420
+          ],
+          [
+            790,
+            420
+          ]
+        ],
+        "direction": 180
+      },
+      {
+        "name": "Oeste_Entrada",
+        "vertices": [
+          [
+            0,
+            300
+          ],
+          [
+            490,
+            300
+          ],
+          [
+            490,
+            420
+          ],
+          [
+            0,
+            420
+          ]
+        ],
+        "direction": 0
+      }
+    ],
+    "exit_lanes": [
+      {
+        "name": "Sur_Salida",
+        "vertices": [
+          [
+            580,
+            510
+          ],
+          [
+            700,
+            510
+          ],
+          [
+            700,
+            720
+          ],
+          [
+            580,
+            720
+          ]
+        ],
+        "direction": 90
+      },
+      {
+        "name": "Norte_Salida",
+        "vertices": [
+          [
+            580,
+            0
+          ],
+          [
+            700,
+            0
+          ],
+          [
+            700,
+            210
+          ],
+          [
+            580,
+            210
+          ]
+        ],
+        "direction": 270
+      },
+      {
+        "name": "Este_Salida",
+        "vertices": [
+          [
+            790,
+            300
+          ],
+          [
+            1280,
+            300
+          ],
+          [
+            1280,
+            420
+          ],
+          [
+            790,
+            420
+          ]
+        ],
+        "direction": 180
+      },
+      {
+        "name": "Oeste_Salida",
+        "vertices": [
+          [
+            0,
+            300
+          ],
+          [
+            490,
+            300
+          ],
+          [
+            490,
+            420
+          ],
+          [
+            0,
+            420
+          ]
+        ],
+        "direction": 0
+      }
+    ]
+  },
+  "drift_detector_config": {
+    "baseline_window": 100,
+    "alert_threshold_psi": 0.25,
+    "is_baseline_established": true
+  }
+}

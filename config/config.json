@@ -1,0 +1,57 @@
+{
+  "application": {
+    "name": "Traffic Analyzer",
+    "version": "1.0.0",
+    "description": "Aplicación de análisis de tráfico vehicular"
+  },
+  "detection": {
+    "model_path": "data/models/yolov8n.pt",
+    "confidence_threshold": 0.25,
+    "classes": [
+      "car",
+      "motorcycle",
+      "bus",
+      "truck"
+    ],
+    "nms_iou_threshold": 0.3,
+    "motion_filter_enabled": true,
+    "motion_threshold": 0.02,
+    "min_area": 400
+  },
+  "tracking": {
+    "default_tracker": "ocsort",
+    "iou_threshold": 0.3,
+    "max_age": 60,
+    "min_hits": 1,
+    "det_thresh": 0.2,
+    "display_hold": 8,
+    "static_filter": {
+      "enabled": true,
+      "min_movement_pixels": 15,
+      "check_frames": 30,
+      "max_static_frames": 90
+    }
+  },
+  "export": {
+    "default_format": "xlsx",
+    "output_directory": "data/results",
+    "include_statistics": true
+  },
+  "ui": {
+    "theme": "dark",
+    "color_accent": "#1f538d",
+    "window_size": {
+      "width": 1400,
+      "height": 900
+    },
+    "video_preview_size": {
+      "width": 960,
+      "height": 540
+    }
+  },
+  "logging": {
+    "level": "INFO",
+    "log_file": "logs/traffic_analyzer.log",
+    "max_size_mb": 10
+  }
+}
