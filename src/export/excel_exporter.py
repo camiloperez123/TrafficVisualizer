@@ -5,9 +5,201 @@ Exportador de datos a Excel y CSV
 import pandas as pd
 import csv
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 import threading
 import time
+
+
+# ─────────────────────────────────────────────────────────────
+# Utilidades de normalización y clasificación de anotaciones
+# ─────────────────────────────────────────────────────────────
+
+# Traducción de categorías de vehículo a español (para la anotación final)
+VEHICLE_CATEGORY_ES = {
+    'car': 'Automóvil',
+    'motorcycle': 'Motocicleta',
+    'bus': 'Bus',
+    'truck': 'Camión',
+    'unknown': 'Desconocido'
+}
+
+
+def translate_category(vehicle_class: str) -> str:
+    """Traduce la categoría de vehículo (clase COCO/YOLO) a una etiqueta en español."""
+    return VEHICLE_CATEGORY_ES.get(vehicle_class, vehicle_class.capitalize() if vehicle_class else 'Desconocido')
+
+
+def confidence_level(confidence: float) -> str:
+    """
+    Clasifica un valor de confianza numérico (0.0-1.0) en un nivel de precisión
+    legible: 'Alta', 'Media' o 'Baja'.
+    """
+    try:
+        c = float(confidence)
+    except (TypeError, ValueError):
+        return 'Desconocida'
+    if c >= 0.70:
+        return 'Alta'
+    if c >= 0.50:
+        return 'Media'
+    return 'Baja'
+
+
+def normalize_crossing_entry(entry: Dict) -> Tuple[str, str]:
+    """
+    Normaliza una entrada de cruce (ya sea de un CheckpointLine o de una vía
+    dentro de un RoadIntersection) a una tupla (nombre_lugar, tipo_movimiento).
+
+    - Para checkpoints: entry tiene 'checkpoint' (nombre/calle) y 'direction'
+      ('entrada'/'salida', según hacia qué lado cruzó el vehículo la línea).
+    - Para intersecciones: entry tiene 'road' (nombre de la calle/vía) y
+      opcionalmente 'road_type' ('entrada'/'salida', definido al crear la vía).
+    """
+    if 'checkpoint' in entry:
+        return entry.get('checkpoint', 'Desconocido'), entry.get('direction', '')
+    if 'road' in entry:
+        return entry.get('road', 'Desconocido'), entry.get('road_type', entry.get('direction', ''))
+    return entry.get('intersection', 'Desconocido'), entry.get('direction', '')
+
+
+def build_vehicle_annotation(vehicle_id, journey: List[Dict], arrival_order: Optional[int] = None,
+                              fps: float = 15.0) -> Dict:
+    """
+    Construye el registro de anotación completo para un vehículo a partir de su
+    recorrido (journey) por checkpoints y/o vías de intersección.
+
+    Incluye: categoría, nivel/valor de confianza, orden de llegada, y la calle
+    de origen y de destino (primera y última calle/checkpoint cruzados).
+    """
+    journey_sorted = sorted(journey, key=lambda x: x['frame']) if journey else []
+
+    places = []
+    movements = []
+    confidences = []
+    for entry in journey_sorted:
+        place, movement = normalize_crossing_entry(entry)
+        places.append(place)
+        movements.append(movement)
+        confidences.append(float(entry.get('confidence', 0.0)))
+
+    vehicle_class = journey_sorted[0].get('vehicle_class', 'unknown') if journey_sorted else 'unknown'
+    categoria = translate_category(vehicle_class)
+
+    calle_origen = places[0] if places else 'Desconocida'
+    calle_destino = places[-1] if len(places) > 1 else (places[0] if places else 'Desconocida')
+    ruta_completa = ' → '.join(
+        f"{p}({m[0].upper()})" if m else p for p, m in zip(places, movements)
+    )
+
+    first_frame = journey_sorted[0]['frame'] if journey_sorted else 0
+    last_frame = journey_sorted[-1]['frame'] if journey_sorted else 0
+
+    conf_avg = sum(confidences) / len(confidences) if confidences else 0.0
+    conf_min = min(confidences) if confidences else 0.0
+    conf_max = max(confidences) if confidences else 0.0
+
+    return {
+        'Orden_Llegada': arrival_order if arrival_order is not None else '',
+        'ID_Vehiculo': vehicle_id,
+        'Categoria': categoria,
+        'Calle_Origen': calle_origen,
+        'Calle_Destino': calle_destino,
+        'Ruta_Completa': ruta_completa,
+        'Total_Puntos_Cruzados': len(places),
+        'Frame_Inicio': first_frame,
+        'Frame_Final': last_frame,
+        'Tiempo_Inicio_Seg': f"{first_frame / fps:.2f}",
+        'Tiempo_Final_Seg': f"{last_frame / fps:.2f}",
+        'Duracion_Seg': f"{(last_frame - first_frame) / fps:.2f}",
+        'Confianza_Promedio': f"{conf_avg:.3f}",
+        'Confianza_Minima': f"{conf_min:.3f}",
+        'Confianza_Maxima': f"{conf_max:.3f}",
+        'Nivel_Confianza': confidence_level(conf_avg),
+    }
+
+
+def build_crossing_detail_rows(vehicle_id, journey: List[Dict], arrival_order: Optional[int] = None,
+                                fps: float = 15.0) -> List[Dict]:
+    """
+    Construye una fila detallada por CADA cruce/checkpoint/vía que un vehículo
+    atravesó, en orden cronológico (columna 'Orden_Paso').
+    """
+    journey_sorted = sorted(journey, key=lambda x: x['frame']) if journey else []
+    rows = []
+    for idx, entry in enumerate(journey_sorted, 1):
+        place, movement = normalize_crossing_entry(entry)
+        conf = float(entry.get('confidence', 0.0))
+        vehicle_class = entry.get('vehicle_class', 'unknown')
+        pos = entry.get('position', (0.0, 0.0)) or (0.0, 0.0)
+        rows.append({
+            'Orden_Llegada': arrival_order if arrival_order is not None else '',
+            'ID_Vehiculo': vehicle_id,
+            'Orden_Paso': idx,
+            'Calle_Checkpoint': place,
+            'Tipo_Movimiento': movement,
+            'Categoria': translate_category(vehicle_class),
+            'Confianza': f"{conf:.3f}",
+            'Nivel_Confianza': confidence_level(conf),
+            'Frame': entry['frame'],
+            'Tiempo_Seg': f"{entry['frame'] / fps:.2f}",
+            'Posicion_X': f"{pos[0]:.1f}",
+            'Posicion_Y': f"{pos[1]:.1f}",
+        })
+    return rows
+
+
+class JourneyCSVWriter:
+    """
+    Escribe en CSV, en tiempo real, un resumen de anotación por vehículo
+    (categoría, confianza, orden de llegada, calle de origen/destino, etc.)
+    a medida que cada vehículo termina su recorrido. Es liviano (solo agrega
+    filas, sin releer el archivo) por lo que no pierde rendimiento con muchos
+    vehículos.
+    """
+
+    FIELDNAMES = [
+        'Orden_Llegada', 'ID_Vehiculo', 'Categoria', 'Calle_Origen', 'Calle_Destino',
+        'Ruta_Completa', 'Total_Puntos_Cruzados', 'Frame_Inicio', 'Frame_Final',
+        'Tiempo_Inicio_Seg', 'Tiempo_Final_Seg', 'Duracion_Seg',
+        'Confianza_Promedio', 'Confianza_Minima', 'Confianza_Maxima', 'Nivel_Confianza'
+    ]
+
+    def __init__(self, output_path: str):
+        self.output_path = output_path
+        self.lock = threading.Lock()
+        self.file = None
+        self.writer = None
+
+    def open(self) -> bool:
+        try:
+            self.file = open(self.output_path, 'w', newline='', encoding='utf-8')
+            self.writer = csv.DictWriter(self.file, fieldnames=self.FIELDNAMES)
+            self.writer.writeheader()
+            print(f"📝 CSV de anotaciones iniciado: {self.output_path}")
+            return True
+        except Exception as e:
+            print(f"❌ Error abriendo CSV de anotaciones: {e}")
+            return False
+
+    def write_record(self, record: Dict):
+        if not self.writer:
+            return
+        with self.lock:
+            try:
+                self.writer.writerow(record)
+                self.file.flush()
+            except Exception as e:
+                print(f"⚠️  Error escribiendo anotación al CSV: {e}")
+
+    def close(self):
+        with self.lock:
+            if self.file:
+                try:
+                    self.file.flush()
+                    self.file.close()
+                    print(f"✅ CSV de anotaciones guardado: {self.output_path}")
+                except Exception as e:
+                    print(f"⚠️  Error cerrando CSV de anotaciones: {e}")
 
 
 class RealtimeCSVWriter:
@@ -89,7 +281,59 @@ class RealtimeCSVWriter:
 
 class ExcelExporter:
     """Clase para exportar resultados del análisis a Excel/CSV"""
-    
+
+    @staticmethod
+    def export_full_report(vehicle_records: List[Dict], crossing_details: List[Dict],
+                            place_stats: List[Dict], output_path: str) -> bool:
+        """
+        Exporta el reporte de anotación COMPLETO en un único Excel con 3 hojas:
+
+        1. Resumen_Vehiculos: una fila por vehículo con categoría, nivel/valor
+           de confianza, orden de llegada, calle de origen y calle de destino.
+        2. Detalle_Cruces: una fila por CADA checkpoint/calle cruzado, en orden.
+        3. Estadisticas_Por_Calle: conteo de entradas/salidas y confianza
+           promedio por cada checkpoint o vía registrada.
+
+        Args:
+            vehicle_records: lista de registros generados con build_vehicle_annotation
+            crossing_details: lista de filas generadas con build_crossing_detail_rows
+            place_stats: lista de estadísticas por checkpoint/calle
+            output_path: ruta del archivo .xlsx de salida
+
+        Returns:
+            True si la exportación fue exitosa
+        """
+        try:
+            vehicles_df = pd.DataFrame(vehicle_records)
+            if len(vehicles_df) > 0 and 'Orden_Llegada' in vehicles_df.columns:
+                vehicles_df = vehicles_df.sort_values('Orden_Llegada')
+
+            details_df = pd.DataFrame(crossing_details)
+            if len(details_df) > 0 and 'Orden_Llegada' in details_df.columns:
+                details_df = details_df.sort_values(['Orden_Llegada', 'Orden_Paso'])
+
+            stats_df = pd.DataFrame(place_stats)
+
+            with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+                if len(vehicles_df) > 0:
+                    vehicles_df.to_excel(writer, sheet_name='Resumen_Vehiculos', index=False)
+                if len(details_df) > 0:
+                    details_df.to_excel(writer, sheet_name='Detalle_Cruces', index=False)
+                if len(stats_df) > 0:
+                    stats_df.to_excel(writer, sheet_name='Estadisticas_Por_Calle', index=False)
+
+            print(f"✅ Reporte de anotación exportado a: {output_path}")
+            print(f"   - {len(vehicles_df)} vehículos anotados")
+            print(f"   - {len(details_df)} cruces detallados")
+            print(f"   - {len(stats_df)} calles/checkpoints con estadísticas")
+            return True
+
+        except Exception as e:
+            print(f"❌ Error exportando reporte de anotación: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
     @staticmethod
     def export_vehicle_journeys(vehicle_journeys: Dict, checkpoints: List, 
                                output_path: str, fps: float = 15.0) -> bool:

@@ -67,6 +67,7 @@ class VehicleDetector:
         self.tracker = None
         self.track_history = {}
         self.vehicle_classes = VEHICLE_CLASSES
+        self._vehicle_class_ids = list(VEHICLE_CLASSES.keys())  # cacheado: evita recrear la lista cada frame
         self.fps = fps
         self.tracker_params = tracker_params or {}
         
@@ -81,6 +82,11 @@ class VehicleDetector:
         
         # Sistema de memoria para IDs perdidos temporalmente
         self.lost_tracks = {}  # {track_id: {'frame': last_frame, 'bbox': last_bbox, 'class': cls, 'position': (x,y)}}
+        
+        # Logging detallado por evento (desactivado por defecto: cada print() en el hot path
+        # de video largo con muchos vehículos genera I/O síncrono que puede costar más que
+        # el propio procesamiento del frame). Activar con config['tracking']['verbose'] = True.
+        self.verbose = bool(config.get('tracking', {}).get('verbose', False)) if config else False
         
         # Calcular timeout adaptativo según FPS
         fps_ratio = fps / 30.0
@@ -120,18 +126,28 @@ class VehicleDetector:
                 print(f"⚠️  No se encontró modelo YOLO en {root_dir / 'data' / 'models'}")
                 model_path = model_n  # Intentar de todos modos
         
+        # Detectar el mejor dispositivo disponible (GPU si existe) y si conviene FP16
+        self.device = 'cpu'
+        self.half = False
+        try:
+            import torch
+            if torch.cuda.is_available():
+                self.device = 'cuda:0'
+                self.half = True  # FP16 en GPU: ~1.5-2x más rápido, sin pérdida notable de precisión
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                self.device = 'mps'
+        except Exception:
+            pass
+        
         # Cargar modelo YOLO
         if ULTRALYTICS_AVAILABLE and os.path.exists(model_path):
             try:
-                # Configurar PyTorch para permitir carga de modelos YOLO (necesario para PyTorch 2.6+)
-                import torch
-                # Guardar configuración original
-                original_weights_only = getattr(torch.load, '__defaults__', None)
-                
                 # Cargar modelo (Ultralytics maneja internamente el weights_only)
                 self.model = YOLO(str(model_path))
+                self.model.to(self.device)
                 model_name = model_path.name if hasattr(model_path, 'name') else Path(model_path).name
                 print(f"✓ Modelo YOLO cargado: {model_name}")
+                print(f"  🖥️  Dispositivo: {self.device}" + (" (FP16)" if self.half else ""))
                 if 'yolov8m' in str(model_path):
                     print(f"  📊 Usando YOLOv8 Medium - Mayor precisión, menos falsos positivos")
             except Exception as e:
@@ -231,7 +247,10 @@ class VehicleDetector:
                     frame_resized = frame
                     scale = 1.0
                 
-                results = self.model(frame_resized, verbose=False, classes=list(VEHICLE_CLASSES.keys()))
+                results = self.model(
+                    frame_resized, verbose=False, classes=self._vehicle_class_ids,
+                    device=self.device, half=self.half
+                )
                 res = results[0]
                 
                 if hasattr(res, 'boxes') and res.boxes is not None:
@@ -490,7 +509,8 @@ class VehicleDetector:
             
             # Si este ID estaba en lost_tracks, quitarlo (reapareció!)
             if tid in self.lost_tracks:
-                print(f"✅ Track {tid} REAPARECIÓ - manteniendo mismo ID")
+                if self.verbose:
+                    print(f"✅ Track {tid} REAPARECIÓ - manteniendo mismo ID")
                 del self.lost_tracks[tid]
             
             bbox = track.get('bbox')
@@ -592,12 +612,14 @@ class VehicleDetector:
             if static_duration >= self.static_check_frames * 2:  # Doble del tiempo mínimo
                 if track_id not in self.static_tracks:
                     self.static_tracks.add(track_id)
-                    print(f"⚠️  Track {track_id} marcado como ESTÁTICO (mov: {total_movement:.1f}px, avg: {avg_movement_per_frame:.2f}px/f, frames: {static_duration})")
+                    if self.verbose:
+                        print(f"⚠️  Track {track_id} marcado como ESTÁTICO (mov: {total_movement:.1f}px, avg: {avg_movement_per_frame:.2f}px/f, frames: {static_duration})")
         else:
             # Si se vuelve a mover, quitar de estáticos INMEDIATAMENTE
             if track_id in self.static_tracks:
                 self.static_tracks.discard(track_id)
-                print(f"✓ Track {track_id} REACTIVADO (mov: {total_movement:.1f}px, avg: {avg_movement_per_frame:.2f}px/f)")
+                if self.verbose:
+                    print(f"✓ Track {track_id} REACTIVADO (mov: {total_movement:.1f}px, avg: {avg_movement_per_frame:.2f}px/f)")
     
     def filter_static_tracks(self, tracks: List[Dict]) -> List[Dict]:
         """
@@ -651,7 +673,8 @@ class VehicleDetector:
                             'class': history['class'],
                             'position': (cx, cy)
                         }
-                        print(f"🔍 Track {tid} marcado como PERDIDO temporalmente (frame {last_frame})")
+                        if self.verbose:
+                            print(f"🔍 Track {tid} marcado como PERDIDO temporalmente (frame {last_frame})")
         
         # Limpiar IDs perdidos que excedieron el timeout
         expired_ids = []
@@ -661,7 +684,8 @@ class VehicleDetector:
         
         for tid in expired_ids:
             del self.lost_tracks[tid]
-            print(f"❌ Track {tid} liberado después de {self.id_reuse_timeout} frames sin detectar")
+            if self.verbose:
+                print(f"❌ Track {tid} liberado después de {self.id_reuse_timeout} frames sin detectar")
     
     def draw_tracks(self, frame: np.ndarray, tracks: List[Dict]) -> np.ndarray:
         """

@@ -153,10 +153,16 @@ class KalmanFilter:
         h = y2 - y1
         measurement = np.array([cx, cy, w, h])
         
-        # Kalman gain
+        # Kalman gain: K = P H^T S^-1, con H = [I4 | 0] y S = H P H^T + R.
+        # BUG ORIGINAL: usaba self.covariance[:4, :] (filas) en vez de
+        # self.covariance[:, :4] (columnas) para P·H^T, lo que producía una
+        # matriz de forma incompatible (4,8) vs (4,4) y lanzaba
+        # LinAlgError en la primera reasociación exitosa de cualquier track.
+        # Como ese error era capturado silenciosamente más arriba, el tracker
+        # BoT-SORT nunca lograba mantener un ID más allá del primer frame.
         projected_cov = self.covariance[:4, :4] + innovation_cov
         kalman_gain = np.linalg.lstsq(
-            projected_cov.T, self.covariance[:4, :].T, rcond=None)[0].T
+            projected_cov.T, self.covariance[:, :4].T, rcond=None)[0].T
         
         # Actualización
         innovation = measurement - self.mean[:4]
@@ -189,7 +195,12 @@ class BotSortTrack:
     
     _count = 0
     
-    def __init__(self, bbox: np.ndarray, score: float, cls: int, frame: np.ndarray):
+    def __init__(self, bbox: np.ndarray, score: float, cls: int, frame: np.ndarray = None,
+                 feat: np.ndarray = None):
+        """
+        feat: característica de apariencia ya calculada (evita recomputar el histograma).
+        Si no se provee, se calcula a partir de `frame` (compatibilidad hacia atrás).
+        """
         BotSortTrack._count += 1
         self.track_id = BotSortTrack._count
         self.bbox = bbox
@@ -205,8 +216,10 @@ class BotSortTrack:
         
         # Características de apariencia (galería de últimos frames)
         self.appearance_features = []
-        feat = extract_appearance_features(frame, bbox)
-        self.appearance_features.append(feat)
+        if feat is None and frame is not None:
+            feat = extract_appearance_features(frame, bbox)
+        if feat is not None:
+            self.appearance_features.append(feat)
         self.max_features = 7  # Balance entre memoria y precisión
         
         # Suavizado exponencial de score
@@ -220,8 +233,11 @@ class BotSortTrack:
         self.bbox[:4] = self.kf.predict()
         return self.bbox
     
-    def update(self, bbox: np.ndarray, score: float, cls: int, frame: np.ndarray):
-        """Actualiza track con nueva detección"""
+    def update(self, bbox: np.ndarray, score: float, cls: int, frame: np.ndarray = None,
+               feat: np.ndarray = None):
+        """Actualiza track con nueva detección.
+        feat: característica de apariencia ya calculada (evita recomputar el histograma).
+        """
         self.bbox = bbox
         self.cls = cls
         self.hits += 1
@@ -235,11 +251,13 @@ class BotSortTrack:
         self.smooth_score = self.alpha * score + (1 - self.alpha) * self.smooth_score
         self.score = self.smooth_score
         
-        # Actualizar características de apariencia
-        feat = extract_appearance_features(frame, bbox)
-        self.appearance_features.append(feat)
-        if len(self.appearance_features) > self.max_features:
-            self.appearance_features.pop(0)
+        # Actualizar características de apariencia (reutiliza la ya calculada en el matching)
+        if feat is None and frame is not None:
+            feat = extract_appearance_features(frame, bbox)
+        if feat is not None:
+            self.appearance_features.append(feat)
+            if len(self.appearance_features) > self.max_features:
+                self.appearance_features.pop(0)
     
     def get_appearance_distance(self, feature: np.ndarray) -> float:
         """
@@ -317,15 +335,24 @@ class BotSortTracker:
         low_detections = detections[(detections[:, 4] >= self.low_conf) & 
                                    (detections[:, 4] < self.high_conf)]
         
-        # 1. Asociación de alta confianza (tracks confirmados + high detections)
-        confirmed_tracks = [t for t in self.tracks if t.hits >= 3]
+        # OPTIMIZACIÓN: calcular la característica de apariencia UNA sola vez por
+        # detección (antes se recalculaba por cada par track×detección, es decir
+        # N_tracks veces el mismo histograma HSV para la misma detección).
+        high_features = [extract_appearance_features(frame, d[:4]) for d in high_detections]
+        low_features = [extract_appearance_features(frame, d[:4]) for d in low_detections]
+        
+        # 1. Asociación de alta confianza (TODOS los tracks vivos, incluidos los
+        #    "tentativos" con hits<3 -- antes solo participaban tracks con hits>=3,
+        #    lo que impedía que un track recién creado llegara a confirmarse: cada
+        #    vehículo generaba un ID nuevo casi cada frame en vez de mantenerse).
+        active_tracks = list(self.tracks)
         unmatched_tracks, unmatched_dets = self._associate(
-            confirmed_tracks, high_detections, frame, use_appearance=True)
+            active_tracks, high_detections, high_features, use_appearance=True)
         
         # 2. Asociación de baja confianza (tracks no matched + low detections)
-        remaining_tracks = [confirmed_tracks[i] for i in unmatched_tracks]
+        remaining_tracks = [active_tracks[i] for i in unmatched_tracks]
         unmatched_tracks2, unmatched_dets2 = self._associate(
-            remaining_tracks, low_detections, frame, use_appearance=True)
+            remaining_tracks, low_detections, low_features, use_appearance=True)
         
         # 3. Asociación final por apariencia pura (para recuperar oclusiones)
         final_unmatched_tracks = [remaining_tracks[i] for i in unmatched_tracks2]
@@ -333,23 +360,20 @@ class BotSortTracker:
                                         low_detections[unmatched_dets2]]) if len(unmatched_dets) > 0 and len(unmatched_dets2) > 0 else (
                                        high_detections[unmatched_dets] if len(unmatched_dets) > 0 else 
                                        low_detections[unmatched_dets2] if len(unmatched_dets2) > 0 else np.array([]))
+        all_unmatched_feats = ([high_features[i] for i in unmatched_dets] +
+                                [low_features[i] for i in unmatched_dets2])
         
         if len(all_unmatched_dets) > 0 and len(final_unmatched_tracks) > 0:
-            self._associate_by_appearance(final_unmatched_tracks, all_unmatched_dets, frame)
+            self._associate_by_appearance(final_unmatched_tracks, all_unmatched_dets,
+                                           all_unmatched_feats)
         
         # 4. Inicializar nuevos tracks con detecciones no asociadas
-        for det in all_unmatched_dets:
+        for det, feat in zip(all_unmatched_dets, all_unmatched_feats):
             # Crear tracks con low_conf para permitir detecciones menos confiables
             if det[4] >= self.low_conf:
-                new_track = BotSortTrack(det[:4], det[4], int(det[5]), frame)
+                new_track = BotSortTrack(det[:4], det[4], int(det[5]), feat=feat)
                 self.tracks.append(new_track)
         
-        # 5. Tracks no confirmados (tentative) - asociar con detecciones restantes
-        tentative_tracks = [t for t in self.tracks if t.hits < 3]
-        for track in tentative_tracks:
-            if track.time_since_update >= 1:
-                continue  # Ya fue procesado o no tiene detección
-            
         # Eliminar tracks perdidos
         self.tracks = [t for t in self.tracks if t.time_since_update < self.max_age]
         
@@ -364,10 +388,15 @@ class BotSortTracker:
         
         return results
     
-    def _associate(self, tracks: List[BotSortTrack], detections: np.ndarray, 
-                  frame: np.ndarray, use_appearance: bool = False) -> Tuple[List[int], List[int]]:
+    def _associate(self, tracks: List[BotSortTrack], detections: np.ndarray,
+                  det_features: List[np.ndarray], use_appearance: bool = False) -> Tuple[List[int], List[int]]:
         """
         Asocia tracks con detecciones usando GIoU + apariencia opcional
+        
+        Args:
+            det_features: características de apariencia ya calculadas (una por detección,
+                          en el mismo orden que `detections`). Evita recomputar el
+                          histograma HSV una vez por cada combinación track×detección.
         
         Returns:
             (índices_tracks_no_matched, índices_detections_no_matched)
@@ -383,12 +412,11 @@ class BotSortTracker:
         giou_matrix = giou_batch(track_bboxes, det_bboxes)
         giou_cost = 1 - giou_matrix  # Convertir a costo
         
-        # Apariencia (si está habilitada)
+        # Apariencia (si está habilitada) - reutiliza las features precalculadas
         if use_appearance and self.appearance_weight > 0:
             appearance_cost = np.zeros_like(giou_cost)
             for i, track in enumerate(tracks):
-                for j, det in enumerate(detections):
-                    feat = extract_appearance_features(frame, det[:4])
+                for j, feat in enumerate(det_features):
                     appearance_cost[i, j] = track.get_appearance_distance(feat)
             
             # Combinar costos
@@ -411,25 +439,25 @@ class BotSortTracker:
             appearance_ok = not use_appearance or combined_cost[row, col] < 0.7
             
             if giou_ok or (giou_matrix[row, col] >= -0.3 and appearance_ok):
-                tracks[row].update(detections[col, :4], detections[col, 4], 
-                                 int(detections[col, 5]), frame)
+                tracks[row].update(detections[col, :4], detections[col, 4],
+                                 int(detections[col, 5]), feat=det_features[col])
                 matches.append((row, col))
                 unmatched_tracks.remove(row)
                 unmatched_dets.remove(col)
         
         return unmatched_tracks, unmatched_dets
     
-    def _associate_by_appearance(self, tracks: List[BotSortTrack], 
-                                detections: np.ndarray, frame: np.ndarray):
-        """Asociación final solo por apariencia (recuperación de oclusiones)"""
+    def _associate_by_appearance(self, tracks: List[BotSortTrack],
+                                detections: np.ndarray, det_features: List[np.ndarray]):
+        """Asociación final solo por apariencia (recuperación de oclusiones).
+        det_features: características ya calculadas, alineadas con `detections`."""
         if len(tracks) == 0 or len(detections) == 0:
             return
         
-        # Matriz de distancias de apariencia
+        # Matriz de distancias de apariencia (reutiliza features precalculadas)
         appearance_cost = np.zeros((len(tracks), len(detections)))
         for i, track in enumerate(tracks):
-            for j, det in enumerate(detections):
-                feat = extract_appearance_features(frame, det[:4])
+            for j, feat in enumerate(det_features):
                 appearance_cost[i, j] = track.get_appearance_distance(feat)
         
         # Hungarian
@@ -440,7 +468,7 @@ class BotSortTracker:
         for row, col in zip(row_indices, col_indices):
             if appearance_cost[row, col] < appearance_threshold:
                 tracks[row].update(detections[col, :4], detections[col, 4],
-                                 int(detections[col, 5]), frame)
+                                 int(detections[col, 5]), feat=det_features[col])
     
     def reset(self):
         """Reinicia el tracker"""

@@ -19,7 +19,11 @@ ROOT_DIR = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from src.core.vehicle_detector import VehicleDetector
-from src.export.excel_exporter import ExcelExporter, RealtimeCSVWriter
+from src.export.excel_exporter import (
+    ExcelExporter, RealtimeCSVWriter, JourneyCSVWriter,
+    build_vehicle_annotation, build_crossing_detail_rows,
+    normalize_crossing_entry, confidence_level
+)
 from src.core.road_intersection import RoadIntersection
 from src.core.intersection_editor import IntersectionEditor
 
@@ -211,9 +215,16 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
         self.canvas_display_h = 0  # Alto de la imagen mostrada
         self.canvas_image_id = None  # ID de la imagen en el canvas
         self.canvas_image_ref = None  # Referencia a la imagen PhotoImage
-        self.excel_incremental_path = None  # Ruta al Excel incremental
-        self.vehicles_written_to_excel = set()  # IDs de vehículos ya escritos al Excel
+        self.vehicles_written_to_excel = set()  # IDs de vehículos ya anotados
         self._checkpoint_was_active_before_play = False  # Flag para restaurar modo tras pausa
+
+        # Sistema de anotación completa (categoría, confianza, orden de llegada, calle origen/destino)
+        self.journey_csv_writer = None  # Writer CSV con el resumen de anotación de cada vehículo
+        self.journey_csv_path = None
+        self.vehicle_arrival_order = {}  # {track_id: orden_de_llegada}
+        self.next_arrival_order = 1  # Contador incremental de orden de llegada
+        self.completed_vehicle_records = []  # Resumen anotado de cada vehículo (para el Excel final)
+        self.crossing_detail_rows = []  # Una fila por cada cruce/checkpoint/calle atravesado
         
         # Sistema nuevo: intersecciones de caminos
         self.intersections = []  # Lista de RoadIntersection
@@ -1266,11 +1277,13 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
         if len(self.temp_checkpoint_points) != 2:
             return
         
-        # Diálogo simple para nombre
+        # Diálogo simple para nombre (usar el nombre de la calle real, ej. "Av. Independencia",
+        # ya que este nombre queda anotado como Calle_Origen / Calle_Destino en la exportación)
         from tkinter import simpledialog
         name = simpledialog.askstring(
-            "Nombre del Checkpoint",
-            f"Nombre para checkpoint {len(self.checkpoints) + 1}:",
+            "Nombre del Checkpoint / Calle",
+            f"Nombre de la calle para el checkpoint {len(self.checkpoints) + 1}\n"
+            f"(ej: 'Av. Independencia', 'Calle Uno'):",
             initialvalue=f"Checkpoint_{len(self.checkpoints) + 1}"
         )
         
@@ -1494,78 +1507,38 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
             summary += f"\n{i+1}. {stats['name']} ({stats['total_vertices']} vértices, {stats['total_roads']} vías)"
         return summary
     
-    def write_vehicle_to_excel_incremental(self, vehicle_id):
-        """Escribe los datos de un vehículo al Excel de forma incremental"""
+    def register_vehicle_annotation(self, vehicle_id):
+        """
+        Registra la anotación completa de un vehículo (categoría, nivel de
+        confianza, orden de llegada, calle de origen y calle de destino, y el
+        detalle de cada cruce) apenas termina su recorrido.
+
+        Escribe una fila al CSV en tiempo real (rápido, no relee el archivo) y
+        guarda el registro en memoria para armar el Excel final con todas las
+        hojas (Resumen_Vehiculos, Detalle_Cruces, Estadisticas_Por_Calle).
+        """
         if vehicle_id not in self.vehicle_journeys:
             return
-        
-        import pandas as pd
-        from openpyxl import load_workbook, Workbook
-        from openpyxl.styles import Font, PatternFill, Alignment
-        
+
         journey = self.vehicle_journeys[vehicle_id]
-        journey_sorted = sorted(journey, key=lambda x: x['frame'])
-        
-        # Crear listado ordenado de checkpoints
-        checkpoint_names = [j['checkpoint'] for j in journey_sorted]
-        checkpoint_sequence = ' → '.join(checkpoint_names)
-        checkpoint_with_direction = ' → '.join([f"{j['checkpoint']}({j['direction'][0].upper()})" for j in journey_sorted])
-        
-        # Tipo de vehículo
-        vehicle_class = journey_sorted[0].get('vehicle_class', 'unknown')
-        
-        # Crear datos del vehículo
-        vehicle_data = {
-            'Vehicle_ID': vehicle_id,
-            'Tipo_Vehiculo': vehicle_class,
-            'Total_Checkpoints_Crossed': len(journey_sorted),
-            'Historial_Checkpoints': checkpoint_sequence,
-            'Checkpoint_Sequence_With_Direction': checkpoint_with_direction,
-            'First_Frame': journey_sorted[0]['frame'] if journey_sorted else 0,
-            'Last_Frame': journey_sorted[-1]['frame'] if journey_sorted else 0,
-            'First_Time_Sec': f"{journey_sorted[0].get('timestamp', 0):.2f}" if journey_sorted else "0.00",
-            'Last_Time_Sec': f"{journey_sorted[-1].get('timestamp', 0):.2f}" if journey_sorted else "0.00",
-            'Duration_Frames': (journey_sorted[-1]['frame'] - journey_sorted[0]['frame']) if len(journey_sorted) > 0 else 0,
-            'Duration_Seconds': f"{(journey_sorted[-1].get('timestamp', 0) - journey_sorted[0].get('timestamp', 0)):.2f}" if len(journey_sorted) > 0 else "0.00",
-        }
-        
-        # Agregar cada checkpoint como columna individual con todos sus datos
-        max_checkpoints = 20  # Máximo de checkpoints a guardar como columnas
-        for i in range(1, max_checkpoints + 1):
-            if i <= len(journey_sorted):
-                j = journey_sorted[i - 1]
-                vehicle_data[f'CP{i}_Order'] = i
-                vehicle_data[f'CP{i}_Name'] = j['checkpoint']
-                vehicle_data[f'CP{i}_Direction'] = j['direction']
-                vehicle_data[f'CP{i}_Frame'] = j['frame']
-                vehicle_data[f'CP{i}_Time_Sec'] = f"{j.get('timestamp', 0):.2f}"
-                vehicle_data[f'CP{i}_Confidence'] = f"{j.get('confidence', 0.0):.3f}"
-            else:
-                vehicle_data[f'CP{i}_Order'] = ''
-                vehicle_data[f'CP{i}_Name'] = ''
-                vehicle_data[f'CP{i}_Direction'] = ''
-                vehicle_data[f'CP{i}_Frame'] = ''
-                vehicle_data[f'CP{i}_Time_Sec'] = ''
-                vehicle_data[f'CP{i}_Confidence'] = ''
-        
-        # Convertir a DataFrame
-        df = pd.DataFrame([vehicle_data])
-        
-        # Si el archivo no existe, crearlo
-        if not self.excel_incremental_path.exists():
-            with pd.ExcelWriter(str(self.excel_incremental_path), engine='openpyxl') as writer:
-                df.to_excel(writer, sheet_name='Vehicle_Journeys', index=False)
-                print(f"📊 Excel creado: {self.excel_incremental_path.name}")
-        else:
-            # Agregar a archivo existente
-            try:
-                existing_df = pd.read_excel(str(self.excel_incremental_path), sheet_name='Vehicle_Journeys')
-                combined_df = pd.concat([existing_df, df], ignore_index=True)
-                with pd.ExcelWriter(str(self.excel_incremental_path), engine='openpyxl', mode='w') as writer:
-                    combined_df.to_excel(writer, sheet_name='Vehicle_Journeys', index=False)
-                print(f"✍️  Vehículo #{vehicle_id} escrito al Excel: {checkpoint_sequence}")
-            except Exception as e:
-                print(f"⚠️  Error escribiendo a Excel incremental: {e}")
+        if not journey:
+            return
+
+        arrival_order = self.vehicle_arrival_order.get(vehicle_id)
+        fps = self.video_player.fps if self.video_player else 15.0
+
+        record = build_vehicle_annotation(vehicle_id, journey, arrival_order, fps)
+        detail_rows = build_crossing_detail_rows(vehicle_id, journey, arrival_order, fps)
+
+        self.completed_vehicle_records.append(record)
+        self.crossing_detail_rows.extend(detail_rows)
+
+        if self.journey_csv_writer:
+            self.journey_csv_writer.write_record(record)
+
+        print(f"✍️  Vehículo #{vehicle_id} anotado ({record['Categoria']}, "
+              f"orden #{arrival_order}, confianza {record['Nivel_Confianza']}): "
+              f"{record['Calle_Origen']} → {record['Calle_Destino']}")
     
     def start_processing(self):
         """Inicia procesamiento"""
@@ -1637,10 +1610,20 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
             print("⚠️  No se pudo iniciar CSV en tiempo real, continuando sin él")
             self.realtime_csv_writer = None
         
-        # Excel incremental para journeys (se escribe cuando un vehículo sale de pantalla)
-        self.excel_incremental_path = ROOT_DIR / 'exports' / f'journeys_incremental_{timestamp}.xlsx'
-        self.excel_incremental_path.parent.mkdir(parents=True, exist_ok=True)
-        self.vehicles_written_to_excel = set()  # Track de vehículos ya escritos
+        # CSV de anotaciones en tiempo real (categoría, confianza, orden de llegada,
+        # calle de origen/destino) - se escribe una fila apenas un vehículo sale de pantalla
+        self.journey_csv_path = ROOT_DIR / 'exports' / f'anotaciones_{timestamp}.csv'
+        self.journey_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        self.journey_csv_writer = JourneyCSVWriter(str(self.journey_csv_path))
+        if not self.journey_csv_writer.open():
+            print("⚠️  No se pudo iniciar CSV de anotaciones, continuando sin él")
+            self.journey_csv_writer = None
+
+        self.vehicles_written_to_excel = set()  # Track de vehículos ya anotados
+        self.vehicle_arrival_order = {}
+        self.next_arrival_order = 1
+        self.completed_vehicle_records = []
+        self.crossing_detail_rows = []
         
         # Thread - siempre procesa todos los frames (max_frames=None)
         self.processing = True
@@ -1746,6 +1729,11 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
                             # Registrar en el journey del vehículo
                             if tid not in self.vehicle_journeys:
                                 self.vehicle_journeys[tid] = []
+
+                            # Asignar orden de llegada la primera vez que este vehículo cruza algo
+                            if tid not in self.vehicle_arrival_order:
+                                self.vehicle_arrival_order[tid] = self.next_arrival_order
+                                self.next_arrival_order += 1
                             
                             # Obtener clase del vehículo
                             vehicle_class = track.get('class')
@@ -1776,6 +1764,15 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
                                 # Registrar en el journey del vehículo
                                 if tid not in self.vehicle_journeys:
                                     self.vehicle_journeys[tid] = []
+
+                                # Asignar orden de llegada la primera vez que este vehículo cruza algo
+                                if tid not in self.vehicle_arrival_order:
+                                    self.vehicle_arrival_order[tid] = self.next_arrival_order
+                                    self.next_arrival_order += 1
+
+                                # Obtener tipo de vía (entrada/salida) definido al crear la calle
+                                road_info = intersection.get_road_by_name(road_crossed)
+                                road_type = road_info.get('type', '') if road_info else ''
                                 
                                 # Obtener clase del vehículo
                                 vehicle_class = track.get('class')
@@ -1787,6 +1784,7 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
                                 self.vehicle_journeys[tid].append({
                                     'intersection': intersection.name,
                                     'road': road_crossed,
+                                    'road_type': road_type,
                                     'frame': frame_idx,
                                     'timestamp': timestamp_seconds,
                                     'position': curr_pos,
@@ -1806,7 +1804,7 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
                 for disappeared_id in disappeared_ids:
                     # Solo escribir si tiene journey y no se ha escrito antes
                     if disappeared_id in self.vehicle_journeys and disappeared_id not in self.vehicles_written_to_excel:
-                        self.write_vehicle_to_excel_incremental(disappeared_id)
+                        self.register_vehicle_annotation(disappeared_id)
                         self.vehicles_written_to_excel.add(disappeared_id)
                         # Liberar memoria del journey (ya está en Excel)
                         del self.vehicle_journeys[disappeared_id]
@@ -1864,7 +1862,11 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
                           f"ETA: {int(eta_seconds)}s")
                     last_log_time = time.time()
                 
-                time.sleep(0.001)
+                # Ceder brevemente al hilo de la GUI solo de forma periódica.
+                # Antes se hacía sleep(0.001) en TODOS los frames, lo que en un
+                # video de 10.000 frames añadía ~10s de espera pura sin ningún beneficio.
+                if frame_idx % 20 == 0:
+                    time.sleep(0.001)
             
             # Log final
             elapsed = time.time() - start_time
@@ -1873,6 +1875,19 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
             if self.realtime_csv_writer:
                 self.realtime_csv_writer.close()
                 self.realtime_csv_writer = None
+
+            # Anotar los vehículos que seguían en pantalla al terminar el video
+            # (antes se perdían: nunca "desaparecían" y por lo tanto nunca se
+            # escribían al Excel/CSV de anotación)
+            for remaining_id in list(self.vehicle_journeys.keys()):
+                if remaining_id not in self.vehicles_written_to_excel:
+                    self.register_vehicle_annotation(remaining_id)
+                    self.vehicles_written_to_excel.add(remaining_id)
+
+            # Cerrar CSV de anotaciones
+            if self.journey_csv_writer:
+                self.journey_csv_writer.close()
+                self.journey_csv_writer = None
             
             print(f"\n{'='*60}")
             print(f"✓ PROCESAMIENTO COMPLETADO")
@@ -1881,9 +1896,9 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
             print(f"Tiempo total: {elapsed:.2f} segundos")
             print(f"FPS promedio: {frame_idx/elapsed:.2f}")
             print(f"Vehículos detectados: {self.detector.get_statistics()['total_vehicles']}")
-            print(f"Vehículos escritos al Excel: {len(self.vehicles_written_to_excel)}")
-            if self.excel_incremental_path and self.excel_incremental_path.exists():
-                print(f"📊 Excel incremental: {self.excel_incremental_path}")
+            print(f"Vehículos anotados (categoría/confianza/calles): {len(self.completed_vehicle_records)}")
+            if self.journey_csv_path and self.journey_csv_path.exists():
+                print(f"📝 CSV de anotaciones: {self.journey_csv_path}")
             print(f"{'='*60}\n")
             
             # Exportar Excel/CSV automáticamente
@@ -2112,7 +2127,10 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
             checkpoints_str = ""
             if tid in self.vehicle_journeys:
                 journeys = self.vehicle_journeys[tid]
-                checkpoints_list = [f"{j['checkpoint']}({j['direction'][0].upper()})" for j in journeys]
+                checkpoints_list = []
+                for j in journeys:
+                    place, movement = normalize_crossing_entry(j)
+                    checkpoints_list.append(f"{place}({movement[0].upper()})" if movement else place)
                 checkpoints_str = " → ".join(checkpoints_list) if checkpoints_list else "---"
             else:
                 checkpoints_str = "---"
@@ -2199,35 +2217,79 @@ class TrafficAnalyzerAdvanced(ctk.CTk):
         if len(self.table_rows) < self.table_row_count:
             self.table_row_count = len(self.table_rows)
     
+    def _build_place_stats(self):
+        """
+        Calcula estadísticas por cada calle/checkpoint a partir del detalle de
+        cruces acumulado (self.crossing_detail_rows): total de cruces,
+        entradas/salidas, vehículos únicos y confianza promedio.
+        """
+        stats_by_place = {}
+        for row in self.crossing_detail_rows:
+            place = row['Calle_Checkpoint']
+            entry = stats_by_place.setdefault(place, {
+                'Calle_Checkpoint': place,
+                'Total_Cruces': 0,
+                'Entradas': 0,
+                'Salidas': 0,
+                'vehiculos_unicos': set(),
+                'confianzas': []
+            })
+            entry['Total_Cruces'] += 1
+            movimiento = (row.get('Tipo_Movimiento') or '').lower()
+            if movimiento == 'entrada':
+                entry['Entradas'] += 1
+            elif movimiento == 'salida':
+                entry['Salidas'] += 1
+            entry['vehiculos_unicos'].add(row['ID_Vehiculo'])
+            try:
+                entry['confianzas'].append(float(row.get('Confianza', 0.0)))
+            except (TypeError, ValueError):
+                pass
+
+        place_stats = []
+        for entry in stats_by_place.values():
+            confs = entry.pop('confianzas')
+            vehiculos = entry.pop('vehiculos_unicos')
+            entry['Vehiculos_Unicos'] = len(vehiculos)
+            entry['Confianza_Promedio'] = f"{(sum(confs) / len(confs)):.3f}" if confs else "0.000"
+            place_stats.append(entry)
+
+        return sorted(place_stats, key=lambda e: e['Calle_Checkpoint'])
+
     def auto_export_results(self):
         """Exporta resultados automáticamente al finalizar procesamiento"""
         if not self.detector:
             return
         
-        # Generar nombre de archivo basado en el video
-        video_name = Path(self.video_player.cap.getBackendName()).stem if self.video_player else "resultados"
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         
         # Crear carpeta de exportación si no existe
         export_dir = ROOT_DIR / "exports"
         export_dir.mkdir(exist_ok=True)
-        
-        # Exportar Excel con recorridos completos
-        if self.vehicle_journeys and len(self.checkpoints) > 0:
-            excel_path = export_dir / f"recorridos_{timestamp}.xlsx"
-            fps = self.video_player.fps if self.video_player else 15.0
-            success = ExcelExporter.export_vehicle_journeys(
-                self.vehicle_journeys,
-                self.checkpoints,
-                str(excel_path),
-                fps
+
+        # Exportar Excel final con la anotación completa: Resumen_Vehiculos
+        # (categoría, confianza, orden de llegada, calle origen/destino),
+        # Detalle_Cruces (cada checkpoint/calle cruzado) y Estadisticas_Por_Calle
+        if self.completed_vehicle_records:
+            excel_path = export_dir / f"anotaciones_{timestamp}.xlsx"
+            place_stats = self._build_place_stats()
+            success = ExcelExporter.export_full_report(
+                self.completed_vehicle_records,
+                self.crossing_detail_rows,
+                place_stats,
+                str(excel_path)
             )
             if success:
-                print(f"\n✅ Excel exportado: {excel_path}")
-                print(f"   📊 Vehículos: {len(self.vehicle_journeys)}")
-                print(f"   📍 Checkpoints: {len(self.checkpoints)}")
-        
-        print(f"\n✅ CSV en tiempo real ya guardado en: runs/detect/track_history.csv")
+                print(f"\n✅ Excel de anotación exportado: {excel_path}")
+                print(f"   📊 Vehículos anotados: {len(self.completed_vehicle_records)}")
+                print(f"   📍 Calles/checkpoints con estadísticas: {len(place_stats)}")
+        else:
+            print("\n⚠️  No hay vehículos anotados para exportar "
+                  "(¿se definieron checkpoints o intersecciones antes de procesar?)")
+
+        if self.journey_csv_path and self.journey_csv_path.exists():
+            print(f"✅ CSV de anotaciones ya guardado en: {self.journey_csv_path}")
+        print(f"✅ CSV en tiempo real ya guardado en: runs/detect/track_history.csv")
     
     def on_closing(self):
         """Cierre de ventana"""
